@@ -75,7 +75,7 @@ curl -X POST https://rfc3161-tsa.YOUR_SUBDOMAIN.workers.dev/tsr \
 
 ## Integration with Existing RFC 3161 Clients
 
-**For our patent implementation:**
+**Multi-authority setup:**
 ```typescript
 import { requestMultiAuthorityTimestamps } from './rfc3161-client';
 
@@ -106,7 +106,7 @@ const TIMESTAMP_AUTHORITIES = [
 
 **1. AI Decision Audit Trails**
 ```typescript
-// Patent 99TB-414505 implementation
+// Timestamp AI conversation for audit compliance
 const chainHash = sha512(aiConversation);
 const timestamp = await fetch('https://rfc3161-tsa.workers.dev/tsr', {
   method: 'POST',
