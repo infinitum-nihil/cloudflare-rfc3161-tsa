@@ -246,11 +246,11 @@ This is a basic implementation demonstrating the concept. PRs welcome for:
 
 MIT License - Free to use, modify, deploy
 
-## Author
+## Why
 
-Built as part of Patent 99TB-414505 (Tamper-Evident AI Decision Verification)
+Cloudflare has the infrastructure for timestamp services but doesn't offer one. This fills that gap using Workers + Durable Objects.
 
-Demonstrates Cloudflare Workers + Durable Objects can provide enterprise-grade cryptographic services with better performance than traditional solutions.
+Shows Cloudflare's platform can provide enterprise-grade cryptographic services with better performance than traditional solutions.
 
 ---
 
