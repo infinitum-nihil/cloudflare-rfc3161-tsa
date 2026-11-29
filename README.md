@@ -34,7 +34,11 @@ plainly where it is weaker.
 | Operations | none | a server you run |
 
 Cloudflare publishes no clock-accuracy guarantee for Workers; the ±1 s figure is what the clock check can
-actually verify. Neither ECDSA P-256 nor Ed25519 is post-quantum.
+actually verify. In the Workers runtime `Date.now()` does not advance while code runs: it returns the time of
+the last I/O, so `genTime` typically reads a few milliseconds behind true time. A community measurement against
+NIST's time.gov found Durable Object `Date.now()` about 0.5–25 ms behind
+([Cloudflare Community, 2026-11-05](https://community.cloudflare.com/t/durable-object-date-now-receipt-behind-nist-https-server-send-timestamps/977577)),
+well inside the declared ±1 s. Neither ECDSA P-256 nor Ed25519 is post-quantum.
 
 ## Deploy
 
