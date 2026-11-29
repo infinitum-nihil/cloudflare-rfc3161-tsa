@@ -4,23 +4,44 @@
   "compatibility_date": "2024-09-23",
   "compatibility_flags": ["nodejs_compat"],
 
-  "durable_objects": {
-    "bindings": [
-      {
-        "name": "TSA",
-        "class_name": "TimestampAuthority"
-      }
-    ]
+  "kv_namespaces": [
+    {
+      "binding": "TSA_KEYS",
+      "id": "e35a5406fb1e4a19a506079a3fed2bf3"
+    }
+  ],
+
+  "r2_buckets": [
+    { "binding": "FONTS", "bucket_name": "infinitum-nihil-fonts" }
+  ],
+
+  "vars": {
+    "TSA_POLICY_OID": "2.25.268284035212348287587543028443676587384",
+    "TSA_ACCURACY_MS": "1000",
+    "CLOCK_FAIL_POLICY": "refuse",
+    "CLOCK_MAX_AGE_S": "300"
   },
+
+  "triggers": {
+    "crons": ["* * * * *"]
+  },
+
+  "routes": [
+    { "pattern": "tsa.infinitum-nihil.com/*", "zone_name": "infinitum-nihil.com" }
+  ],
 
   "migrations": [
     {
       "tag": "v1",
       "new_classes": ["TimestampAuthority"]
+    },
+    {
+      "tag": "v2",
+      "deleted_classes": ["TimestampAuthority"]
     }
   ],
 
   "observability": {
-    "enabled": true
+    "enabled": false
   }
 }

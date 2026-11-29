@@ -115,7 +115,7 @@ sha256sum contract.pdf | cut -d' ' -f1 | xargs -I {} curl -X POST https://rfc316
 # Proves: Contract existed at this time (backdating impossible)
 ```
 
-**3. AI Decision Audit Trail** (Patent 99TB-414505)
+**3. AI Decision Audit Trail**
 ```typescript
 // Hash AI conversation
 const conversationHash = await sha512(JSON.stringify({
