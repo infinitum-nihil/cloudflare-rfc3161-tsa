@@ -79,3 +79,5 @@ certificate expires, verify as of the token's own time: `openssl ts -verify … 
 ## License
 
 MIT
+
+Built with love for all by infinitum nihil
