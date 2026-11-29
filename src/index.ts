@@ -1,107 +1,162 @@
 /**
  * Cloudflare RFC 3161 Timestamp Authority
  *
- * Stateless worker — no Durable Objects. Signing key stored in KV.
+ * Two request formats on one Worker:
+ *  1. RFC 3161 DER (standard): POST / or /tsr with Content-Type: application/timestamp-query.
+ *     ECDSA P-256 TSA certificate issued by the operator's own root; verify with `openssl ts -verify`.
+ *  2. Legacy JSON (pre-2026-11 clients): POST /tsr with a hex digest body. Ed25519 signature over
+ *     the exact bytes returned in `signed_bytes_b64`. Not RFC 3161 on the wire; kept for continuity.
  *
- * Features:
- * - Ed25519 signing (fast, quantum-resistant ready)
- * - KV key storage (persistent, globally replicated)
- * - Sub-50ms latency (vs 1-10s external TSAs)
- * - RFC 3161 compliant responses
+ * Stateless: no Durable Objects. Keys come from Worker secrets; the legacy Ed25519 key falls back
+ * to KV (where it lived until 2026-11) if its secrets are not set, and says so in logs and /health.
  */
+import { handleDerRequest, derRejection, type DerTsaConfig } from './der-tsa';
+import { CLOCK_STATUS_KEY, DEFAULT_TIME_SOURCES, clockGateReason, readClockStatus, resetClockCache, runClockCheck } from './clock-check';
 
 interface Env {
   TSA_KEYS: KVNamespace;
   FONTS: R2Bucket;
+  // Legacy JSON path (Ed25519), Worker secrets: base64 PKCS#8 private key and base64 SPKI public key.
+  LEGACY_ED25519_PKCS8_B64?: string;
+  LEGACY_ED25519_SPKI_B64?: string;
+  // DER path, Worker secrets.
+  TSA_SIGNING_KEY?: string;   // ECDSA P-256 PKCS#8 PEM
+  TSA_CERT_CHAIN?: string;    // TSA cert PEM, then root PEM
+  // DER path, wrangler vars.
+  TSA_POLICY_OID?: string;
+  TSA_ACCURACY_MS?: string;
+  // Clock check, wrangler vars.
+  CLOCK_FAIL_POLICY?: string;   // 'refuse' (default) or 'annotate'
+  CLOCK_MAX_AGE_S?: string;     // default 300
+  TIME_SOURCES?: string;        // comma-separated; default DEFAULT_TIME_SOURCES
+}
+
+function timeSources(env: Env): string[] {
+  return (env.TIME_SOURCES ? env.TIME_SOURCES.split(',') : DEFAULT_TIME_SOURCES).map(s => s.trim()).filter(Boolean);
+}
+
+function accuracyMs(env: Env): number {
+  const n = Number(env.TSA_ACCURACY_MS ?? '1000');
+  return Number.isFinite(n) && n > 0 ? n : 1000;
 }
 
 /**
- * Load or generate the Ed25519 signing key from KV.
- * On first call, generates a new keypair and stores it.
- * Subsequent calls load from KV (cached at edge).
+ * Clock gate shared by both request formats. Returns null to proceed, or a reason to refuse.
+ * With CLOCK_FAIL_POLICY=annotate it never refuses; the caller marks the response instead.
  */
-async function getSigningKey(env: Env): Promise<{ privateKey: CryptoKey; publicKeyB64: string }> {
-  const storedPrivate = await env.TSA_KEYS.get('signing_key_private');
-  const storedPublic = await env.TSA_KEYS.get('signing_key_public');
-
-  if (storedPrivate && storedPublic) {
-    const keyBytes = Uint8Array.from(atob(storedPrivate), c => c.charCodeAt(0));
-    const privateKey = await crypto.subtle.importKey(
-      'pkcs8',
-      keyBytes,
-      { name: 'Ed25519' },
-      false,
-      ['sign']
-    );
-    return { privateKey, publicKeyB64: storedPublic };
-  }
-
-  // Generate new Ed25519 keypair
-  const keyPair = await crypto.subtle.generateKey(
-    { name: 'Ed25519' },
-    true,
-    ['sign', 'verify']
-  );
-
-  const privateKeyBytes = await crypto.subtle.exportKey('pkcs8', keyPair.privateKey);
-  const privateKeyB64 = btoa(String.fromCharCode(...new Uint8Array(privateKeyBytes)));
-  const publicKeyBytes = await crypto.subtle.exportKey('spki', keyPair.publicKey);
-  const publicKeyB64 = btoa(String.fromCharCode(...new Uint8Array(publicKeyBytes)));
-
-  await env.TSA_KEYS.put('signing_key_private', privateKeyB64);
-  await env.TSA_KEYS.put('signing_key_public', publicKeyB64);
-
-  console.log('[TSA] Generated new Ed25519 signing key (stored in KV)');
-  return { privateKey: keyPair.privateKey, publicKeyB64 };
-}
-
-/**
- * Handle RFC 3161 timestamp request
- */
-async function handleTimestampRequest(request: Request, env: Env): Promise<Response> {
+async function clockGate(env: Env): Promise<{ refuse: string | null; warning: string | null }> {
+  let reason: string | null;
   try {
-    const body = await request.text();
-    const hash = body.trim();
+    let status = await readClockStatus(env.TSA_KEYS);
+    if (!status) {
+      // First request after a fresh deploy, before the cron has run: check inline once
+      // rather than refusing for up to a minute.
+      console.log('[TSA] no clock status yet; running the clock check inline');
+      status = await runClockCheck(timeSources(env), accuracyMs(env));
+      await env.TSA_KEYS.put(CLOCK_STATUS_KEY, JSON.stringify(status));
+      resetClockCache();
+    }
+    reason = clockGateReason(status, Number(env.CLOCK_MAX_AGE_S ?? '300') || 300);
+  } catch (e) {
+    reason = `clock status unreadable: ${(e as Error).message}`;
+  }
+  if (!reason) return { refuse: null, warning: null };
+  if ((env.CLOCK_FAIL_POLICY ?? 'refuse') === 'annotate') {
+    console.warn(`[TSA] clock gate failed, signing anyway (CLOCK_FAIL_POLICY=annotate): ${reason}`);
+    return { refuse: null, warning: reason };
+  }
+  console.error(`[TSA] refusing to sign: ${reason}`);
+  return { refuse: reason, warning: null };
+}
 
-    if (!hash || hash.length < 32) {
+const TSA_NAME = 'Infinitum Nihil RFC 3161 TSA';
+
+type LegacyKeySource = 'secret' | 'kv';
+
+/**
+ * Load the legacy Ed25519 signing key. Never generates a new one: a new key would silently
+ * break verification continuity for every token already issued, so a missing key is an error.
+ */
+async function getLegacySigningKey(env: Env): Promise<{ privateKey: CryptoKey; publicKeyB64: string; source: LegacyKeySource }> {
+  let privB64 = env.LEGACY_ED25519_PKCS8_B64;
+  let pubB64 = env.LEGACY_ED25519_SPKI_B64;
+  let source: LegacyKeySource = 'secret';
+  if (!privB64 || !pubB64) {
+    privB64 = (await env.TSA_KEYS.get('signing_key_private')) ?? undefined;
+    pubB64 = (await env.TSA_KEYS.get('signing_key_public')) ?? undefined;
+    source = 'kv';
+    console.warn('[TSA][JSON] legacy Ed25519 key loaded from KV: LEGACY_ED25519_* secrets are not set');
+  }
+  if (!privB64 || !pubB64) {
+    throw new Error('legacy Ed25519 signing key not found in secrets or KV; refusing to generate a new one');
+  }
+  const keyBytes = Uint8Array.from(atob(privB64), c => c.charCodeAt(0));
+  const privateKey = await crypto.subtle.importKey('pkcs8', keyBytes, { name: 'Ed25519' }, false, ['sign']);
+  return { privateKey, publicKeyB64: pubB64, source };
+}
+
+function toB64(b: Uint8Array): string {
+  let s = '';
+  for (let i = 0; i < b.length; i++) s += String.fromCharCode(b[i]);
+  return btoa(s);
+}
+
+function randomSerialHex(): string {
+  return Array.from(crypto.getRandomValues(new Uint8Array(16)), x => x.toString(16).padStart(2, '0')).join('');
+}
+
+/**
+ * Legacy JSON timestamp. Field names and types are unchanged for existing clients.
+ * Changes (2026-11): serial_number is 128 random bits (was the ms timestamp, which collided);
+ * `signed_bytes_b64` added: the signature covers exactly these bytes.
+ */
+async function handleLegacyJsonRequest(request: Request, env: Env): Promise<Response> {
+  try {
+    const hash = (await request.text()).trim().toLowerCase();
+    if (!/^([0-9a-f]{64}|[0-9a-f]{96}|[0-9a-f]{128})$/.test(hash)) {
+      console.warn(`[TSA][JSON] rejected: body is not a SHA-256/384/512 hex digest (length ${hash.length})`);
       return Response.json({
-        error: 'Invalid hash - provide SHA-256 or SHA-512 hex string'
+        status: 'rejected',
+        error: 'Invalid hash - provide a SHA-256, SHA-384 or SHA-512 hex digest'
       }, { status: 400 });
     }
 
-    const { privateKey, publicKeyB64 } = await getSigningKey(env);
+    const gate = await clockGate(env);
+    if (gate.refuse) {
+      return Response.json({ status: 'rejected', error: `clock check: ${gate.refuse}` }, { status: 503 });
+    }
+
+    const { privateKey, publicKeyB64 } = await getLegacySigningKey(env);
 
     const timestamp = new Date();
-    const timestampMs = timestamp.getTime();
-
     const token = {
       version: 1,
-      tsa_name: 'Infinitum Nihil RFC 3161 TSA',
-      hash: hash,
+      tsa_name: TSA_NAME,
+      hash,
       timestamp: timestamp.toISOString(),
-      timestamp_ms: timestampMs,
-      serial_number: timestampMs.toString(16)
+      timestamp_ms: timestamp.getTime(),
+      serial_number: randomSerialHex()
     };
 
-    const tokenStr = JSON.stringify(token);
-    const tokenBytes = new TextEncoder().encode(tokenStr);
-    const signature = await crypto.subtle.sign('Ed25519', privateKey, tokenBytes);
-    const signatureB64 = btoa(String.fromCharCode(...new Uint8Array(signature)));
+    const tokenBytes = new TextEncoder().encode(JSON.stringify(token));
+    const signature = new Uint8Array(await crypto.subtle.sign('Ed25519', privateKey, tokenBytes));
 
     return Response.json({
       status: 'granted',
-      token: token,
-      signature: signatureB64,
+      token,
+      signature: toB64(signature),
+      signed_bytes_b64: toB64(tokenBytes),
       algorithm: 'Ed25519',
-      tsa_certificate: publicKeyB64
+      tsa_certificate: publicKeyB64,
+      ...(gate.warning ? { clock_check_warning: gate.warning } : {})
     }, {
       headers: {
-        'Content-Type': 'application/timestamp-reply',
-        'X-TSA-Name': 'Infinitum Nihil RFC 3161 TSA',
+        'X-TSA-Name': TSA_NAME,
         'X-Timestamp': timestamp.toISOString()
       }
     });
   } catch (error) {
+    console.error(`[TSA][JSON] failed: ${(error as Error).stack || (error as Error).message}`);
     return Response.json({
       status: 'rejected',
       error: (error as Error).message
@@ -109,11 +164,57 @@ async function handleTimestampRequest(request: Request, env: Env): Promise<Respo
   }
 }
 
+function derConfig(env: Env): DerTsaConfig | null {
+  if (!env.TSA_SIGNING_KEY || !env.TSA_CERT_CHAIN || !env.TSA_POLICY_OID) return null;
+  return {
+    signingKeyPkcs8Pem: env.TSA_SIGNING_KEY,
+    certChainPem: env.TSA_CERT_CHAIN,
+    policyOid: env.TSA_POLICY_OID,
+    accuracyMs: accuracyMs(env),
+  };
+}
+
+async function handleDerHttp(request: Request, env: Env): Promise<Response> {
+  const body = new Uint8Array(await request.arrayBuffer());
+  const headers: Record<string, string> = { 'Content-Type': 'application/timestamp-reply' };
+  const gate = await clockGate(env);
+  if (gate.refuse) {
+    return new Response(derRejection('timeNotAvailable', `clock check: ${gate.refuse}`), { headers });
+  }
+  if (gate.warning) headers['X-TSA-Clock-Check-Warning'] = gate.warning;
+  const reply = await handleDerRequest(body, derConfig(env), new Date());
+  return new Response(reply, { headers });
+}
+
+/** Serve one certificate from the configured chain: index 0 = TSA cert, last = root. */
+async function handleCert(env: Env, which: 'tsa' | 'root' | 'chain'): Promise<Response> {
+  const chain = env.TSA_CERT_CHAIN;
+  if (!chain) return new Response('DER timestamping is not configured', { status: 503 });
+  const blocks = [...chain.matchAll(/-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/g)].map(m => m[0]);
+  if (blocks.length === 0) {
+    console.error('[TSA] TSA_CERT_CHAIN secret holds no certificate');
+    return new Response('certificate chain misconfigured', { status: 500 });
+  }
+  const pem = which === 'chain' ? blocks.join('\n') : which === 'tsa' ? blocks[0] : blocks[blocks.length - 1];
+  return new Response(pem + '\n', {
+    headers: { 'Content-Type': 'application/x-pem-file', 'Cache-Control': 'public, max-age=3600' }
+  });
+}
+
+async function certFingerprints(env: Env): Promise<Record<string, string> | null> {
+  const chain = env.TSA_CERT_CHAIN;
+  if (!chain) return null;
+  const ders = [...chain.matchAll(/-----BEGIN CERTIFICATE-----([\s\S]*?)-----END CERTIFICATE-----/g)]
+    .map(m => Uint8Array.from(atob(m[1].replace(/\s+/g, '')), c => c.charCodeAt(0)));
+  const fp = async (d: Uint8Array) => Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', d)), x => x.toString(16).padStart(2, '0').toUpperCase()).join(':');
+  return { tsa_sha256: await fp(ders[0]), root_sha256: await fp(ders[ders.length - 1]) };
+}
+
 /**
- * Return Ed25519 public key in PEM format
+ * Return the legacy Ed25519 public key in PEM format (verifies every JSON token since 2026-04-08)
  */
 async function handlePublicKey(env: Env): Promise<Response> {
-  const { publicKeyB64 } = await getSigningKey(env);
+  const { publicKeyB64 } = await getLegacySigningKey(env);
 
   const pemLines = publicKeyB64.match(/.{1,64}/g) || [publicKeyB64];
   const pem = `-----BEGIN PUBLIC KEY-----\n${pemLines.join('\n')}\n-----END PUBLIC KEY-----\n`;
@@ -158,41 +259,34 @@ function landingPage(): Response {
   <h1>RFC 3161 Timestamp Authority</h1>
   <p>Cryptographic timestamp service compliant with <a href="https://www.rfc-editor.org/rfc/rfc3161">RFC 3161</a>. Operated by infinitum nihil for verifiable proof-of-existence timestamping.</p>
 
-  <h2>Usage</h2>
-  <pre><code>curl -X POST https://tsa.infinitum-nihil.com/tsr \\
-  -H "Content-Type: text/plain" \\
-  -d "&lt;sha512-hex-hash&gt;"</code></pre>
+  <h2>RFC 3161 (standard)</h2>
+  <pre><code>openssl ts -query -data file.pdf -sha256 -cert -out req.tsq
+curl -s -H "Content-Type: application/timestamp-query" \\
+  --data-binary @req.tsq https://tsa.infinitum-nihil.com/ -o resp.tsr
+curl -s https://tsa.infinitum-nihil.com/certs/root.pem -o root.pem   # check its fingerprint (see /health)
+openssl ts -verify -data file.pdf -in resp.tsr -CAfile root.pem</code></pre>
+  <p>Accepts SHA-256, SHA-384 and SHA-512 message imprints. Tokens are CMS SignedData, ECDSA P-256 / SHA-256,
+  issued under the infinitum nihil root. The root is not in public trust stores: pin it by its SHA-256 fingerprint, as with FreeTSA.</p>
 
-  <p>Submit a SHA-256 or SHA-512 hex digest. Returns a JSON timestamp token with Ed25519 signature.</p>
-
-  <h2>Response Format</h2>
-  <pre><code>{
-  "status": "granted",
-  "token": {
-    "version": 1,
-    "tsa_name": "Infinitum Nihil RFC 3161 TSA",
-    "hash": "&lt;your-hash&gt;",
-    "timestamp": "2026-03-11T17:00:00.000Z",
-    "timestamp_ms": 1773516000000,
-    "serial_number": "19ce8f43a80"
-  },
-  "signature": "&lt;Ed25519-base64&gt;",
-  "algorithm": "Ed25519",
-  "tsa_certificate": "&lt;public-key-base64&gt;"
-}</code></pre>
+  <h2>Legacy JSON (pre-2026-11 clients)</h2>
+  <pre><code>curl -X POST https://tsa.infinitum-nihil.com/tsr -d "&lt;sha256|sha384|sha512 hex digest&gt;"</code></pre>
+  <p>Returns JSON with an Ed25519 signature over the exact bytes in <code>signed_bytes_b64</code>. Not RFC 3161 on the wire.
+  Verify with the public key at <a href="/public-key">/public-key</a>.</p>
 
   <h2>Endpoints</h2>
-  <div class="endpoint"><strong>POST /tsr</strong> &mdash; Submit hash, receive signed timestamp token</div>
-  <div class="endpoint"><strong>GET /public-key</strong> &mdash; <a href="/public-key">Ed25519 public key (PEM)</a> for signature verification</div>
-  <div class="endpoint"><strong>GET /health</strong> &mdash; <a href="/health">Service health status</a></div>
+  <div class="endpoint"><strong>POST /</strong> or <strong>/tsr</strong> with <code>application/timestamp-query</code> &mdash; RFC 3161 TimeStampReq &rarr; TimeStampResp</div>
+  <div class="endpoint"><strong>POST /tsr</strong> (hex body) &mdash; legacy JSON token</div>
+  <div class="endpoint"><strong>GET /certs/root.pem</strong>, <strong>/certs/tsa.pem</strong>, <strong>/certs/chain.pem</strong> &mdash; certificates for verification</div>
+  <div class="endpoint"><strong>GET /public-key</strong> &mdash; legacy Ed25519 public key (PEM)</div>
+  <div class="endpoint"><strong>GET /health</strong> &mdash; status, policy OID, declared accuracy, certificate fingerprints</div>
 
-  <h2>Technical Details</h2>
+  <h2>Technical details</h2>
   <ul>
-    <li><strong>Algorithm:</strong> Ed25519 (RFC 8032)</li>
-    <li><strong>Key Storage:</strong> Cloudflare KV (persistent, globally replicated)</li>
-    <li><strong>Time Source:</strong> Cloudflare NTP-synced edge (sub-millisecond accuracy)</li>
-    <li><strong>TLS Trust Chain:</strong> Cloudflare Universal SSL on infinitum-nihil.com &rarr; publicly-trusted CA</li>
-    <li><strong>Latency:</strong> Sub-50ms (edge compute, no external TSA round-trip)</li>
+    <li><strong>RFC 3161 signing:</strong> ECDSA P-256 with SHA-256; SigningCertificateV2 (RFC 5816); random 128-bit serials</li>
+    <li><strong>Legacy signing:</strong> Ed25519 (RFC 8032). Neither algorithm is post-quantum.</li>
+    <li><strong>Keys:</strong> Worker secrets. The root key is held offline by the operator.</li>
+    <li><strong>Time source:</strong> the Cloudflare Workers clock. Declared accuracy is &plusmn;1 s; Cloudflare publishes no clock-accuracy guarantee, and this has not been independently measured.</li>
+    <li><strong>Independence:</strong> this TSA is operated by infinitum nihil. Use it alongside independent TSAs, not instead of them.</li>
   </ul>
 </body>
 </html>`;
@@ -226,12 +320,21 @@ export default {
       });
     }
 
-    // Health check (no signing key needed)
+    // Health check: reports configuration, never key material
     if (url.pathname === '/health') {
+      const der = derConfig(env);
       return Response.json({
         status: 'healthy',
         tsa: 'Infinitum Nihil RFC 3161',
-        architecture: 'stateless-kv'
+        architecture: 'stateless',
+        der: der ? { configured: true, policy_oid: der.policyOid, accuracy_ms: der.accuracyMs, certificates: await certFingerprints(env) }
+                 : { configured: false },
+        legacy_json: { key_source: env.LEGACY_ED25519_PKCS8_B64 && env.LEGACY_ED25519_SPKI_B64 ? 'secret' : 'kv' },
+        clock: {
+          policy: env.CLOCK_FAIL_POLICY ?? 'refuse',
+          gate: clockGateReason(await readClockStatus(env.TSA_KEYS).catch(() => null), Number(env.CLOCK_MAX_AGE_S ?? '300') || 300) ?? 'ok',
+          last_check: await readClockStatus(env.TSA_KEYS).catch(() => null)
+        }
       });
     }
 
@@ -240,16 +343,36 @@ export default {
       return landingPage();
     }
 
-    // Public key
+    // Legacy Ed25519 public key (verifies JSON tokens)
     if (request.method === 'GET' && url.pathname === '/public-key') {
       return handlePublicKey(env);
     }
 
-    // RFC 3161 timestamp request
+    // DER certificates, for pinning and for `openssl ts -verify`
+    if (request.method === 'GET' && url.pathname === '/certs/tsa.pem') return handleCert(env, 'tsa');
+    if (request.method === 'GET' && url.pathname === '/certs/root.pem') return handleCert(env, 'root');
+    if (request.method === 'GET' && url.pathname === '/certs/chain.pem') return handleCert(env, 'chain');
+
+    // RFC 3161 DER request: selected by Content-Type, on / or /tsr
+    const contentType = (request.headers.get('Content-Type') || '').split(';')[0].trim().toLowerCase();
+    if (request.method === 'POST' && (url.pathname === '/' || url.pathname === '/tsr') && contentType === 'application/timestamp-query') {
+      return handleDerHttp(request, env);
+    }
+
+    // Legacy JSON timestamp request
     if (request.method === 'POST' && url.pathname === '/tsr') {
-      return handleTimestampRequest(request, env);
+      return handleLegacyJsonRequest(request, env);
     }
 
     return new Response('Not found', { status: 404 });
+  },
+
+  /** Cron (every minute): check this Worker's clock against independent sources, store the result. */
+  async scheduled(_controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
+    const status = await runClockCheck(timeSources(env), accuracyMs(env));
+    ctx.waitUntil(
+      env.TSA_KEYS.put(CLOCK_STATUS_KEY, JSON.stringify(status))
+        .catch(e => console.error(`[clock] could not store clock status in KV: ${(e as Error).message}`))
+    );
   }
 };

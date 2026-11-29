@@ -15,6 +15,17 @@
     { "binding": "FONTS", "bucket_name": "infinitum-nihil-fonts" }
   ],
 
+  "vars": {
+    "TSA_POLICY_OID": "2.25.268284035212348287587543028443676587384",
+    "TSA_ACCURACY_MS": "1000",
+    "CLOCK_FAIL_POLICY": "refuse",
+    "CLOCK_MAX_AGE_S": "300"
+  },
+
+  "triggers": {
+    "crons": ["* * * * *"]
+  },
+
   "routes": [
     { "pattern": "tsa.infinitum-nihil.com/*", "zone_name": "infinitum-nihil.com" }
   ],
